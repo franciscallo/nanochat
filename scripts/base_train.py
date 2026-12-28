@@ -476,6 +476,7 @@ def check_stop_requested():
         if synced_signal > 0:
             stop_requested = True
             stop_signal = synced_signal
+        return synced_signal > 0
     return stop_requested
 
 signal.signal(signal.SIGINT, _handle_stop_signal)
