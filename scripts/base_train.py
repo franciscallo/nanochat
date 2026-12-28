@@ -440,16 +440,26 @@ def save_training_checkpoint(ckpt_step, ckpt_dataloader_state_dict):
 
 # Graceful Ctrl+C (SIGINT) / SIGTERM handling: save the last finished checkpoint before exiting
 stop_requested = False
+local_signal_received = False
 stop_signal = None
+_stop_tensor = torch.zeros(1, dtype=torch.int32, device=device) if is_ddp_initialized() else None
+
 def _handle_stop_signal(signum, frame):
-    global stop_requested, stop_signal
-    if not stop_requested:
+    global stop_requested, local_signal_received, stop_signal
+    if not local_signal_received:
+        local_signal_received = True
         stop_requested = True
-        stop_signal = signum
+        if stop_signal is None:
+            stop_signal = signum
         if master_process:
-            sig_name = "Ctrl+C (SIGINT)" if signum == signal.SIGINT else f"signal {signum}"
-            msg = f"\n{sig_name} received! Stopping and saving the last finished checkpoint before exiting (press Ctrl+C again to force quit)...\n"
-            os.write(sys.stderr.fileno(), msg.encode("utf-8"))
+            try:
+                sig_label = "Ctrl+C (SIGINT)" if signum == signal.SIGINT else signal.Signals(signum).name
+                force_hint = "press Ctrl+C again" if signum == signal.SIGINT else f"send {sig_label} again"
+                msg = f"\n{sig_label} received! Stopping and saving the last finished checkpoint before exiting ({force_hint} to force quit)...\n"
+                fd = sys.stderr.fileno() if sys.stderr is not None else 2
+                os.write(fd, msg.encode("utf-8"))
+            except Exception:
+                pass
     else:
         signal.signal(signum, signal.SIG_DFL)
         if signum == signal.SIGINT:
@@ -457,13 +467,15 @@ def _handle_stop_signal(signum, frame):
         os.kill(os.getpid(), signum)
 
 def check_stop_requested():
-    """Synchronize stop_requested across ranks in DDP so all ranks exit together."""
-    global stop_requested
-    if ddp:
-        stop_tensor = torch.tensor(int(stop_requested), dtype=torch.int32, device=device)
-        dist.all_reduce(stop_tensor, op=dist.ReduceOp.MAX)
-        if stop_tensor.item() > 0:
+    """Synchronize stop_requested and stop_signal across ranks in DDP so all ranks exit together."""
+    global stop_requested, stop_signal
+    if is_ddp_initialized():
+        _stop_tensor.fill_((stop_signal or signal.SIGINT) if stop_requested else 0)
+        dist.all_reduce(_stop_tensor, op=dist.ReduceOp.MAX)
+        synced_signal = int(_stop_tensor.item())
+        if synced_signal > 0:
             stop_requested = True
+            stop_signal = synced_signal
     return stop_requested
 
 signal.signal(signal.SIGINT, _handle_stop_signal)
@@ -549,23 +561,20 @@ while True:
     if last_step or (step > 0 and step != args.resume_from_step and args.save_every > 0 and step % args.save_every == 0):
         save_training_checkpoint(step, dataloader_state_dict)
         last_saved_step = step
+        if check_stop_requested():
+            break
 
     # termination conditions (TODO: possibly also add loss explosions etc.)
-    if last_step or check_stop_requested():
+    if last_step:
         break
-
-    # Snapshot dataloader state for the last finished step before advancing it during micro-steps
-    last_finished_dataloader_state_dict = dataloader_state_dict
 
     # -------------------------------------------------------------------------
     # single training step
     # evaluate the gradient
     synchronize()
     t0 = time.time()
-    step_interrupted = False
     for micro_step in range(grad_accum_steps):
-        if not ddp and stop_requested:
-            step_interrupted = True
+        if not is_ddp_initialized() and stop_requested:
             break
         loss = model(x, y)
         train_loss = loss.detach() # for logging
@@ -575,7 +584,7 @@ while True:
         else:
             loss.backward()
         x, y, dataloader_state_dict = next(train_loader) # prefetch the next batch while the GPU is busy with forward/backward
-    if not ddp and (step_interrupted or stop_requested):
+    if not is_ddp_initialized() and stop_requested:
         synchronize()
         model.zero_grad(set_to_none=True)
         break
@@ -677,6 +686,8 @@ if val_bpb is not None:
 
 # cleanup
 wandb_run.finish() # wandb run finish
+if is_ddp_initialized():
+    dist.barrier() # ensure all ranks finish saving checkpoints and flushing logs before any rank exits
 compute_cleanup()
 if stop_requested:
     sys.exit(128 + (stop_signal if stop_signal is not None else signal.SIGINT))
