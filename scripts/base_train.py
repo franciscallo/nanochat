@@ -14,9 +14,11 @@ python -m scripts.base_train --depth=4 --max-seq-len=512 --device-batch-size=1 -
 import os
 os.environ["PYTORCH_ALLOC_CONF"] = "expandable_segments:True"
 import gc
+import sys
 import json
 import time
 import math
+import signal
 import argparse
 from dataclasses import asdict
 from contextlib import contextmanager
@@ -412,10 +414,71 @@ print0(f"Tokens / micro-batch / rank: {args.device_batch_size} x {args.max_seq_l
 print0(f"Tokens / micro-batch: {world_tokens_per_fwdbwd:,}")
 print0(f"Total batch size {total_batch_size:,} => gradient accumulation steps: {grad_accum_steps}")
 
+def save_training_checkpoint(ckpt_step, ckpt_dataloader_state_dict):
+    save_checkpoint(
+        checkpoint_dir,
+        ckpt_step,
+        orig_model.state_dict(), # model parameters
+        optimizer.state_dict(), # optimizer state
+        { # metadata saved as json
+            "step": ckpt_step,
+            "val_bpb": val_bpb, # loss at last step
+            "model_config": model_config_kwargs,
+            "user_config": user_config, # inputs to the training script
+            "device_batch_size": args.device_batch_size,
+            "max_seq_len": args.max_seq_len,
+            "total_batch_size": total_batch_size,
+            "dataloader_state_dict": ckpt_dataloader_state_dict,
+            "loop_state": { # all loop state (other than step) so that we can resume training
+                "min_val_bpb": min_val_bpb,
+                "smooth_train_loss": smooth_train_loss,
+                "total_training_time": total_training_time,
+            },
+        },
+        rank=ddp_rank,
+    )
+
+# Graceful Ctrl+C (SIGINT) / SIGTERM handling: save the last finished checkpoint before exiting
+stop_requested = False
+stop_signal = None
+def _handle_stop_signal(signum, frame):
+    global stop_requested, stop_signal
+    if not stop_requested:
+        stop_requested = True
+        stop_signal = signum
+        if master_process:
+            sig_name = "Ctrl+C (SIGINT)" if signum == signal.SIGINT else f"signal {signum}"
+            msg = f"\n{sig_name} received! Stopping and saving the last finished checkpoint before exiting (press Ctrl+C again to force quit)...\n"
+            os.write(sys.stderr.fileno(), msg.encode("utf-8"))
+    else:
+        signal.signal(signum, signal.SIG_DFL)
+        if signum == signal.SIGINT:
+            raise KeyboardInterrupt
+        os.kill(os.getpid(), signum)
+
+def check_stop_requested():
+    """Synchronize stop_requested across ranks in DDP so all ranks exit together."""
+    global stop_requested
+    if ddp:
+        stop_tensor = torch.tensor(int(stop_requested), dtype=torch.int32, device=device)
+        dist.all_reduce(stop_tensor, op=dist.ReduceOp.MAX)
+        if stop_tensor.item() > 0:
+            stop_requested = True
+    return stop_requested
+
+signal.signal(signal.SIGINT, _handle_stop_signal)
+signal.signal(signal.SIGTERM, _handle_stop_signal)
+
+last_saved_step = args.resume_from_step if resuming else -1
+last_finished_dataloader_state_dict = dataloader_state_dict
+
 # Go!
 while True:
     last_step = step == num_iterations # loop runs num_iterations+1 times so that we can eval/save at the end
     flops_so_far = num_flops_per_token * total_batch_size * step
+
+    if check_stop_requested():
+        break
 
     # once in a while: evaluate the val bpb (all ranks participate)
     if args.eval_every > 0 and (last_step or step % args.eval_every == 0):
@@ -434,6 +497,8 @@ while True:
             "val/bpb": val_bpb,
         })
         model.train()
+        if check_stop_requested():
+            break
 
     # once in a while: estimate the CORE metric (all ranks participate)
     # use the original uncompiled model because the inputs keep changing shape
@@ -451,63 +516,57 @@ while True:
             "centered_results": results["centered_results"],
         })
         model.train()
+        if check_stop_requested():
+            break
 
     # once in a while: sample from the model (only on master process)
     # use the original uncompiled model because the inputs keep changing shape
-    if args.sample_every > 0 and master_process and (last_step or (step > 0 and step % args.sample_every == 0)):
-        model.eval()
-        prompts = [
-            "The capital of France is",
-            "The chemical symbol of gold is",
-            "If yesterday was Friday, then tomorrow will be",
-            "The opposite of hot is",
-            "The planets of the solar system are:",
-            "My favorite color is",
-            "If 5*x + 3 = 13, then x is",
-        ]
-        engine = Engine(orig_model, tokenizer) # use orig_model to avoid recompilation
-        for prompt in prompts:
-            tokens = tokenizer(prompt, prepend="<|bos|>")
-            with disable_fp8(orig_model):
-                sample, _ = engine.generate_batch(tokens, num_samples=1, max_tokens=16, temperature=0)
-            print0(tokenizer.decode(sample[0]))
-        model.train()
+    if args.sample_every > 0 and (last_step or (step > 0 and step % args.sample_every == 0)):
+        if master_process:
+            model.eval()
+            prompts = [
+                "The capital of France is",
+                "The chemical symbol of gold is",
+                "If yesterday was Friday, then tomorrow will be",
+                "The opposite of hot is",
+                "The planets of the solar system are:",
+                "My favorite color is",
+                "If 5*x + 3 = 13, then x is",
+            ]
+            engine = Engine(orig_model, tokenizer) # use orig_model to avoid recompilation
+            for prompt in prompts:
+                if stop_requested:
+                    break
+                tokens = tokenizer(prompt, prepend="<|bos|>")
+                with disable_fp8(orig_model):
+                    sample, _ = engine.generate_batch(tokens, num_samples=1, max_tokens=16, temperature=0)
+                print0(tokenizer.decode(sample[0]))
+            model.train()
+        if check_stop_requested():
+            break
 
     # save checkpoint: at the end of the run, or every save_every steps, except at the first step or the resume step
     if last_step or (step > 0 and step != args.resume_from_step and args.save_every > 0 and step % args.save_every == 0):
-        save_checkpoint(
-            checkpoint_dir,
-            step,
-            orig_model.state_dict(), # model parameters
-            optimizer.state_dict(), # optimizer state
-            { # metadata saved as json
-                "step": step,
-                "val_bpb": val_bpb, # loss at last step
-                "model_config": model_config_kwargs,
-                "user_config": user_config, # inputs to the training script
-                "device_batch_size": args.device_batch_size,
-                "max_seq_len": args.max_seq_len,
-                "total_batch_size": total_batch_size,
-                "dataloader_state_dict": dataloader_state_dict,
-                "loop_state": { # all loop state (other than step) so that we can resume training
-                    "min_val_bpb": min_val_bpb,
-                    "smooth_train_loss": smooth_train_loss,
-                    "total_training_time": total_training_time,
-                },
-            },
-            rank=ddp_rank,
-        )
+        save_training_checkpoint(step, dataloader_state_dict)
+        last_saved_step = step
 
     # termination conditions (TODO: possibly also add loss explosions etc.)
-    if last_step:
+    if last_step or check_stop_requested():
         break
+
+    # Snapshot dataloader state for the last finished step before advancing it during micro-steps
+    last_finished_dataloader_state_dict = dataloader_state_dict
 
     # -------------------------------------------------------------------------
     # single training step
     # evaluate the gradient
     synchronize()
     t0 = time.time()
+    step_interrupted = False
     for micro_step in range(grad_accum_steps):
+        if not ddp and stop_requested:
+            step_interrupted = True
+            break
         loss = model(x, y)
         train_loss = loss.detach() # for logging
         loss = loss / grad_accum_steps # each .backward() is a grad sum => normalize loss here
@@ -516,6 +575,10 @@ while True:
         else:
             loss.backward()
         x, y, dataloader_state_dict = next(train_loader) # prefetch the next batch while the GPU is busy with forward/backward
+    if not ddp and (step_interrupted or stop_requested):
+        synchronize()
+        model.zero_grad(set_to_none=True)
+        break
     # step the optimizer
     lrm = get_lr_multiplier(step)
     muon_momentum = get_muon_momentum(step)
@@ -582,6 +645,7 @@ while True:
     # state update
     first_step_of_run = (step == 0) or (resuming and step == args.resume_from_step)
     step += 1
+    last_finished_dataloader_state_dict = dataloader_state_dict
 
     # The garbage collector is sadly a little bit overactive and for some poorly understood reason,
     # it spends ~500ms scanning for cycles quite frequently, just to end up cleaning up very few tiny objects each time.
@@ -593,6 +657,18 @@ while True:
     elif step % 5000 == 0: # every 5000 steps...
         gc.collect() # manually collect, just to be safe for very, very long runs
 
+# If interrupted by Ctrl+C / SIGTERM, save the last finished checkpoint before exiting
+if stop_requested:
+    if step > 0 and step != last_saved_step:
+        print0(f"Saving checkpoint for last finished step {step}...")
+        save_training_checkpoint(step, last_finished_dataloader_state_dict)
+        last_saved_step = step
+        print0(f"Saved checkpoint at step {step}. Resume with: --resume-from-step={step}")
+    elif step == 0:
+        print0("Interrupted before completing step 1; no checkpoint saved.")
+    else:
+        print0(f"Checkpoint for last finished step {step} was already saved.")
+
 # print a few more stats
 print0(f"Peak memory usage: {get_max_memory() / 1024 / 1024:.2f}MiB")
 print0(f"Total training time: {total_training_time/60:.2f}m")
@@ -602,3 +678,5 @@ if val_bpb is not None:
 # cleanup
 wandb_run.finish() # wandb run finish
 compute_cleanup()
+if stop_requested:
+    sys.exit(128 + (stop_signal if stop_signal is not None else signal.SIGINT))
